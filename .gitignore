@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+.idea/
+.DS_Store
+raman_example/
+raman_study/
+example/
+study/
+*_ranks.csv

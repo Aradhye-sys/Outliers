@@ -1,778 +1,530 @@
-from __future__ import annotations
+import argparse
+import warnings
+from pathlib import Path
 
 import numpy as np
-from scipy.stats import chi2
-from sklearn.covariance import LedoitWolf, MinCovDet
+import pandas as pd
+from scipy.ndimage import gaussian_filter1d, uniform_filter1d
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial.distance import cdist
+from sklearn.covariance import LedoitWolf
 from sklearn.decomposition import PCA
-from sklearn.mixture import GaussianMixture
+from threadpoolctl import threadpool_limits
 
-__all__ = [
-    "aero_anomaly_scores",
-    "AERO",
-    "AERO_blocks",
-    "recommend_aero_removal",
+SEED = 8122026
+EPS = 1e-12
+N_FOLDS = 5
+PERMUTATIONS = 39
+VERSION = "A2-PA95-RawLW-F6"
+MIN_FIT = MIN_CAL = 20
+FAMILIES = {
+    "F1_local": ["reference_scan_5", "reference_scan_30", "reference_scan_60"],
+    "F2_reconstruction": ["reconstruction_scan_10", "reconstruction_scan_60"],
+    "F3_multiscale": ["scale_high_max", "scale_low_max", "scale_broad_rms"],
+    "F4_functional": ["functional_shape"],
+    "F5_residual": ["residual_relative_rms", "residual_scan_5", "residual_scan_60"],
+    "F6_MD": ["MD_raw_LW"],
+}
+SCORE_COLS = list(dict.fromkeys(d for v in FAMILIES.values() for d in v))
+RESIDUAL = [
+    "residual_relative_rms",
+    "residual_scan_5",
+    "residual_scan_30",
+    "residual_scan_60",
+    "residual_peak_absolute",
+    "residual_peak_positive",
+    "residual_peak_negative",
+    "residual_p95_absolute",
+    "residual_extent_3mad",
+    "residual_excess_rms",
+    "residual_relative_l2",
+    "residual_peak_wavenumber",
 ]
+AUTO_METHOD = "median_plus_3_scaled_MAD"
 
-_AERO_BLOCK_TRAJECTORY_CACHE = {}
 
-def _ensure_mxn(spectra, wn=None) -> np.ndarray:
-    x = np.asarray(spectra, dtype=float)
-    if x.ndim != 2:
-        raise ValueError(f"spectra must be 2D, got {x.shape}")
-    if wn is None:
-        return x
-    w = np.asarray(wn, dtype=float).ravel()
-    if x.shape[0] == w.size:
-        return x
-    if x.shape[1] == w.size:
-        return x.T
-    raise ValueError(f"Neither spectra axis matches len(wn). spectra={x.shape}, len(wn)={w.size}")
+def l2(X):
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or not np.isfinite(X).all():
+        raise ValueError("Expected finite spectra matrix N x P")
+    norm = np.linalg.norm(X, axis=1)
+    if np.any(norm <= 0):
+        raise ValueError("The batch contains a spectrum with zero norm.")
+    return X / norm[:, None]
 
-def _robust_snv_rows(x: np.ndarray) -> np.ndarray:
-    med = np.median(x, axis=1, keepdims=True)
-    mad = np.median(np.abs(x - med), axis=1, keepdims=True) + 1e-12
-    return (x - med) / mad
 
-def _robust_z(values: np.ndarray) -> np.ndarray:
-    v = np.asarray(values, dtype=float)
-    med = np.median(v)
-    mad = np.median(np.abs(v - med)) + 1e-12
-    return (v - med) / (1.4826 * mad)
+def distances(X):
+    return cdist(X, X, "euclidean") / np.sqrt(X.shape[1])
 
-def _percentile_rank(values: np.ndarray) -> np.ndarray:
-    v = np.asarray(values, dtype=float)
-    order = np.argsort(v, kind="mergesort")
-    ranks = np.empty(v.size, dtype=float)
-    ranks[order] = np.arange(v.size, dtype=float)
-    return ranks / max(v.size - 1, 1)
 
-def _normalise01(values: np.ndarray) -> np.ndarray:
-    v = np.asarray(values, dtype=float)
-    lo, hi = np.nanpercentile(v, [1, 99])
-    return np.clip((v - lo) / (hi - lo + 1e-12), 0.0, 1.0)
+def largest_component(adjacency, indices, density):
+    _, components = connected_components(csr_matrix(adjacency), directed=False)
+    groups = (indices[components == label] for label in np.unique(components))
+    return min(groups, key=lambda group: (-len(group), np.median(density[group]), group[0]))
 
-def _bh_fdr(pvals: np.ndarray, q: float):
-    p = np.asarray(pvals, dtype=float)
-    n = p.size
-    if n == 0:
-        return np.zeros(0, dtype=bool), np.nan
-    order = np.argsort(p)
-    p_sorted = p[order]
-    thresh = (np.arange(1, n + 1) / n) * float(q)
-    below = p_sorted <= thresh
-    if not np.any(below):
-        return np.zeros(n, dtype=bool), np.nan
-    kmax = np.max(np.where(below)[0])
-    p_cut = p_sorted[kmax]
-    return p <= p_cut, float(p_cut)
 
-def _robust_md(scores_use: np.ndarray, cov_mode: str = "mcd") -> np.ndarray:
-    s = np.asarray(scores_use, dtype=float)
-    if s.ndim != 2:
-        raise ValueError(f"scores_use must be 2D, got {s.shape}")
-    if s.shape[1] == 1:
-        x = s[:, 0]
-        med = np.median(x)
-        mad = np.median(np.abs(x - med)) + 1e-12
-        return np.abs((x - med) / (1.4826 * mad))
+def reference_indices(spectra):
+    n = len(spectra)
+    if n < MIN_FIT + 1:
+        raise ValueError("Too few spectra to fit the reference folds. Use a larger batch.")
+    k = min(n - 1, round(2 * np.sqrt(n)))
+    distance = distances(spectra)
+    np.fill_diagonal(distance, np.inf)
+    neighbours = np.argsort(distance, axis=1, kind="stable")[:, :k]
+    density = np.take_along_axis(distance, neighbours, axis=1).mean(axis=1)
+    adjacent = np.zeros((n, n), bool)
+    adjacent[np.arange(n)[:, None], neighbours] = True
+    mutual = adjacent & adjacent.T
+    component = largest_component(mutual, np.arange(n), density)
+    dense = component[density[component] <= np.median(density[component])]
+    subset = largest_component(mutual[np.ix_(dense, dense)], dense, density)
+    return np.argsort(density, kind="stable")[: len(subset)], k
 
-    mode = cov_mode.lower()
-    if mode == "mcd":
-        try:
-            return np.sqrt(MinCovDet(random_state=0).fit(s).mahalanobis(s))
-        except Exception:
-            mode = "lw"
-    if mode == "lw":
-        cov = LedoitWolf().fit(s)
-        diff = s - cov.location_
-        invcov = np.linalg.pinv(cov.covariance_)
-        md2 = np.einsum("ij,jk,ik->i", diff, invcov, diff)
-        return np.sqrt(np.maximum(md2, 0.0))
-    if mode == "emp":
-        mu = s.mean(axis=0, keepdims=True)
-        diff = s - mu
-        cov = np.cov(diff, rowvar=False) + np.eye(s.shape[1]) * 1e-9
-        invcov = np.linalg.pinv(cov)
-        md2 = np.einsum("ij,jk,ik->i", diff, invcov, diff)
-        return np.sqrt(np.maximum(md2, 0.0))
-    raise ValueError("cov_mode must be one of: 'mcd', 'lw', 'emp'")
 
-def _map_core_sensitivity(sensitivity: float):
-    s = float(np.clip(sensitivity, 0.0, 1.0))
-    if s < 0.35:
-        cov_mode = "emp"
-    elif s < 0.70:
-        cov_mode = "lw"
-    else:
-        cov_mode = "mcd"
-    return {
-        "n_sig_pcs": int(np.clip(int(round(4 + 8 * s)), 2, 50)),
-        "cov_mode": cov_mode,
-        "max_remove_frac": float(0.02 * (1 - s) + 0.12 * s),
-        "fdr_q": float(0.005 * (1 - s) + 0.10 * s),
-    }
+def snv(x):
+    m = np.median(x, axis=1, keepdims=True)
+    return (x - m) / (np.median(abs(x - m), axis=1, keepdims=True) + EPS)
 
-def _pca_md_score(
-    features_nxm: np.ndarray,
-    *,
-    n_components: int,
-    exclude_pc1: bool,
-    robust_feature_scale: bool = False,
-    random_state: int = 0,
-) -> np.ndarray:
-    x = np.asarray(features_nxm, dtype=float)
-    if robust_feature_scale:
-        center = np.median(x, axis=0, keepdims=True)
-        scale = np.median(np.abs(x - center), axis=0, keepdims=True) + 1e-12
-        x = (x - center) / scale
-    else:
-        x = x - x.mean(axis=0, keepdims=True)
 
-    n_components = int(min(n_components, x.shape[0] - 2, x.shape[1]))
-    if n_components < 2:
-        return np.zeros(x.shape[0], dtype=float)
+def channel_stats(x, floor=False):
+    m = np.median(x, axis=0)
+    d = np.median(abs(x - m), axis=0)
+    if floor:
+        d = np.maximum(d, 0.05 * np.median(d[d > EPS]) if np.any(d > EPS) else EPS)
+    return m, d + EPS
 
-    scores = PCA(n_components=n_components, random_state=random_state).fit_transform(x)
-    scores_use = scores[:, 1:] if exclude_pc1 else scores
-    dim = max(scores_use.shape[1], 1)
 
-    try:
-        cov = MinCovDet(random_state=random_state).fit(scores_use)
-        md2 = cov.mahalanobis(scores_use)
-    except Exception:
-        cov = LedoitWolf().fit(scores_use)
-        diff = scores_use - cov.location_
-        invcov = np.linalg.pinv(cov.covariance_)
-        md2 = np.einsum("ij,jk,ik->i", diff, invcov, diff)
+def standardise(t, v, floor=False):
+    m, d = channel_stats(t, floor)
+    return (v - m) / (1.4826 * d)
 
-    pvals = np.maximum(1.0 - chi2.cdf(np.maximum(md2, 0.0), df=dim), 1e-300)
-    return -np.log10(pvals)
 
-def _pca_reconstruction_score(features_nxm: np.ndarray, n_components: int = 14, random_state: int = 0) -> np.ndarray:
-    x = np.asarray(features_nxm, dtype=float)
-    center = np.median(x, axis=0, keepdims=True)
-    scale = np.median(np.abs(x - center), axis=0, keepdims=True) + 1e-12
-    xs = (x - center) / scale
-    n_components = int(min(n_components, xs.shape[0] - 2, xs.shape[1]))
-    if n_components < 2:
-        return np.zeros(xs.shape[0], dtype=float)
-    pca = PCA(n_components=n_components, random_state=random_state)
-    latent = pca.fit_transform(xs)
-    recon = pca.inverse_transform(latent)
-    return np.abs(_robust_z(np.sqrt(np.mean((xs - recon) ** 2, axis=1))))
+def rms(x):
+    return np.sqrt(np.mean(x * x, axis=1))
 
-def _spectral_qc_components(raw_nxm: np.ndarray, robust_shape_nxm: np.ndarray) -> dict[str, np.ndarray]:
-    d1 = np.diff(robust_shape_nxm, axis=1)
-    d2 = np.diff(robust_shape_nxm, n=2, axis=1)
-    median_shape = np.median(robust_shape_nxm, axis=0)
-    median_norm = np.linalg.norm(median_shape) + 1e-12
-    corr_distance = 1.0 - (
-        robust_shape_nxm @ median_shape
-    ) / ((np.linalg.norm(robust_shape_nxm, axis=1) * median_norm) + 1e-12)
 
-    return {
-        "mean_intensity": np.abs(_robust_z(raw_nxm.mean(axis=1))),
-        "intensity_std": np.abs(_robust_z(raw_nxm.std(axis=1))),
-        "dynamic_range": np.abs(_robust_z(np.ptp(raw_nxm, axis=1))),
-        "roughness": np.abs(_robust_z(np.mean(np.abs(d1), axis=1))),
-        "max_jump": np.abs(_robust_z(np.max(np.abs(d1), axis=1))),
-        "curvature": np.abs(_robust_z(np.mean(np.abs(d2), axis=1))),
-        "median_mismatch": np.abs(_robust_z(corr_distance)),
-    }
-
-def _spectral_qc_score(qc: dict[str, np.ndarray]) -> np.ndarray:
-    parts = np.column_stack(list(qc.values()))
-    return np.max(parts, axis=1) + 0.5 * np.sum(parts > 4.0, axis=1)
-
-def _tail_separation(rank_values: np.ndarray) -> float:
-    r = np.asarray(rank_values, dtype=float)
-    hi = np.nanmedian(r[r >= np.nanpercentile(r, 90)])
-    mid = np.nanmedian(r[(r >= np.nanpercentile(r, 40)) & (r <= np.nanpercentile(r, 60))])
-    spread = np.nanpercentile(r, 75) - np.nanpercentile(r, 25) + 1e-12
-    return float(np.clip((hi - mid) / spread, 0.0, 4.0) / 4.0)
-
-def _view_agreement(name: str, ranks: dict[str, np.ndarray]) -> float:
-    target = np.asarray(ranks[name], dtype=float)
-    others = [np.asarray(v, dtype=float) for k, v in ranks.items() if k != name]
-    if not others:
-        return 0.5
-    vals = []
-    for other in others:
-        if np.std(target) < 1e-12 or np.std(other) < 1e-12:
-            continue
-        vals.append(np.corrcoef(target, other)[0, 1])
-    if not vals:
-        return 0.5
-    # Agreement helps, but a view is allowed to be complementary rather than identical.
-    return float(np.clip(0.5 + 0.5 * np.nanmedian(vals), 0.15, 1.0))
-
-def _bulk_penalty(rank_values: np.ndarray) -> float:
-    r = np.asarray(rank_values, dtype=float)
-    high_fraction = float(np.mean(r > 0.8))
-    # Penalise views that call almost everything high, but do not suppress broad contamination completely.
-    return float(np.clip(1.15 - high_fraction, 0.45, 1.0))
-
-def _adaptive_weights(ranks: dict[str, np.ndarray]) -> dict[str, float]:
-    priors = {
-        "shape_no_pc1": 1.35,
-        "shape_with_pc1": 1.15,
-        "standardized_shape": 1.10,
-        "first_derivative": 0.85,
-        "second_derivative": 0.55,
-        "reconstruction_error": 0.95,
-        "spectral_qc": 1.05,
-    }
-    raw = {}
-    for name, values in ranks.items():
-        sep = _tail_separation(values)
-        agree = _view_agreement(name, ranks)
-        penalty = _bulk_penalty(values)
-        raw[name] = priors.get(name, 1.0) * (0.45 + 0.55 * sep) * (0.60 + 0.40 * agree) * penalty
-    total = sum(raw.values()) + 1e-12
-    return {name: float(val / total) for name, val in raw.items()}
-
-def _score_tail_recommendation(score: np.ndarray, stability: np.ndarray | None = None) -> dict:
-    score = np.asarray(score, dtype=float)
-    n = score.size
-    ordered = np.sort(score)
-    x = np.linspace(0, 1, n)
-    y = _normalise01(ordered)
-
-    best = None
-    for k in range(max(3, int(0.50 * n)), max(4, int(0.95 * n))):
-        p1 = np.polyfit(x[: k + 1], y[: k + 1], 1)
-        p2 = np.polyfit(x[k:], y[k:], 1)
-        err = np.sum((y[: k + 1] - np.polyval(p1, x[: k + 1])) ** 2)
-        err += np.sum((y[k:] - np.polyval(p2, x[k:])) ** 2)
-        ratio = (p2[0] + 1e-12) / (p1[0] + 1e-12)
-        if ratio < 1.4:
-            err *= 1.35
-        if best is None or err < best[0]:
-            best = (err, k, ratio)
-    elbow_pct = 100.0 * (1.0 - x[best[1]])
-
-    med = np.median(score)
-    mad = np.median(np.abs(score - med)) + 1e-12
-    robust_pct = 100.0 * np.mean(score > med + 3.0 * 1.4826 * mad)
-
-    try:
-        gm = GaussianMixture(n_components=2, covariance_type="full", n_init=20, random_state=0).fit(score.reshape(-1, 1))
-        high = int(np.argmax(gm.means_.ravel()))
-        mix_pct = 100.0 * np.mean(gm.predict_proba(score.reshape(-1, 1))[:, high] > 0.5)
-    except Exception:
-        mix_pct = np.nan
-
-    broad_cues = np.asarray([elbow_pct, mix_pct], dtype=float)
-    broad_finite = broad_cues[np.isfinite(broad_cues)]
-    broad = float(np.nanmedian(broad_finite)) if broad_finite.size else 10.0
-
-    stability_75 = np.nan
-    stability_90 = np.nan
-    if stability is not None:
-        st = np.asarray(stability, dtype=float)
-        stability_75 = 100.0 * float(np.mean(st > 0.75))
-        stability_90 = 100.0 * float(np.mean(st > 0.90))
-
-    # The broad elbow/mixture estimate marks the suspicious tail. It can be too
-    # aggressive when the dataset has continuous drift, so the default operating
-    # suggestion is anchored to robust separation and bootstrap stability.
-    core_cues = np.asarray([robust_pct, stability_75, stability_90], dtype=float)
-    core_cues = core_cues[np.isfinite(core_cues)]
-    positive_core = core_cues[core_cues > 0.0]
-    if positive_core.size:
-        core = float(np.nanmedian(positive_core))
-    else:
-        core = float(0.5 * broad)
-
-    recommended = 0.55 * core + 0.45 * broad
-    low = min(core, recommended)
-    high = max(broad, recommended)
-
-    return {
-        "recommended_percent": float(np.clip(recommended, 1.0, 45.0)),
-        "recommended_range": (float(np.clip(low, 1.0, 60.0)), float(np.clip(high, 1.0, 60.0))),
-        "core_percent": float(np.clip(core, 0.0, 60.0)),
-        "broad_tail_percent": float(np.clip(broad, 0.0, 60.0)),
-        "elbow_percent": float(np.clip(elbow_pct, 0.0, 100.0)),
-        "robust_z3_percent": float(np.clip(robust_pct, 0.0, 100.0)),
-        "mixture_percent": float(mix_pct) if np.isfinite(mix_pct) else np.nan,
-        "stability75_percent": float(stability_75) if np.isfinite(stability_75) else np.nan,
-        "stability90_percent": float(stability_90) if np.isfinite(stability_90) else np.nan,
-        "tail_slope_ratio": float(best[2]),
-    }
-
-def _bootstrap_stability(
-    ranks: dict[str, np.ndarray],
-    weights: dict[str, float],
-    n_boot: int,
-    random_state: int,
-) -> np.ndarray:
-    names = list(weights)
-    base = sum(weights[name] * ranks[name] for name in names)
-    rec = _score_tail_recommendation(base)
-    pct = rec["recommended_percent"]
-    n = base.size
-    n_select = int(np.clip(round(n * pct / 100.0), 1, n))
-    rng = np.random.default_rng(random_state)
-    selected = np.zeros(n, dtype=float)
-    for _ in range(int(max(n_boot, 1))):
-        view_names = list(rng.choice(names, size=len(names), replace=True))
-        score_b = np.zeros(n, dtype=float)
-        for name in view_names:
-            score_b += weights[name] * ranks[name]
-        order = np.argsort(score_b)
-        selected[order[-n_select:]] += 1.0
-    return selected / float(max(n_boot, 1))
-
-def _aero_iterative_fdr_core(
-    spectra_mxn: np.ndarray,
-    aero_score: np.ndarray,
-    *,
-    sensitivity: float = 0.64,
-    random_state: int = 0,
-    exclude_pc1: bool = True,
-    max_loops: int = 50,
-    min_remaining: int = 20,
-) -> dict:
-    x_mxn = np.asarray(spectra_mxn, dtype=float)
-    x = x_mxn.T.copy()
-    n = x.shape[0]
-    params = _map_core_sensitivity(sensitivity)
-    aero_score = np.asarray(aero_score, dtype=float)
-
-    x -= x.mean(axis=0, keepdims=True)
-    keep_mask = np.ones(n, dtype=bool)
-    core_rank = np.zeros(n, dtype=float)
-    core_pvalue = np.ones(n, dtype=float)
-    core_md = np.zeros(n, dtype=float)
-    history = []
-
-    for loop in range(int(max_loops)):
-        idx = np.where(keep_mask)[0]
-        n_cur = idx.size
-        if n_cur < max(int(min_remaining), int(params["n_sig_pcs"]) + 2):
-            break
-
-        x_cur = x[idx]
-        n_components = int(min(params["n_sig_pcs"], x_cur.shape[0] - 1, x_cur.shape[1]))
-        if n_components < 2:
-            break
-
-        scores = PCA(n_components=n_components, random_state=int(random_state)).fit_transform(x_cur)
-        scores_use = scores[:, 1:] if exclude_pc1 else scores
-        dim = max(scores_use.shape[1], 1)
-        md = _robust_md(scores_use, cov_mode=params["cov_mode"])
-        md2 = md ** 2
-        pvals = np.maximum(1.0 - chi2.cdf(md2, df=dim), 1e-300)
-        reject, p_cut = _bh_fdr(pvals, q=params["fdr_q"])
-        out_local = np.where(reject)[0]
-
-        max_remove = int(np.floor(params["max_remove_frac"] * n_cur))
-        if max_remove < 1 and out_local.size > 0:
-            max_remove = 1
-        if out_local.size > max_remove and max_remove > 0:
-            # Primary order follows the FDR p-value; AERO evidence breaks ties.
-            order = np.lexsort((-aero_score[idx[out_local]], pvals[out_local]))
-            out_local = out_local[order[:max_remove]]
-
-        out_idx = idx[out_local]
-        if out_idx.size:
-            iter_strength = 1.0 - (loop / max(int(max_loops), 1))
-            p_strength = _normalise01(-np.log10(np.maximum(pvals[out_local], 1e-300)))
-            core_rank[out_idx] = np.maximum(
-                core_rank[out_idx],
-                0.70 * iter_strength + 0.30 * p_strength,
-            )
-            core_pvalue[out_idx] = np.minimum(core_pvalue[out_idx], pvals[out_local])
-            core_md[out_idx] = np.maximum(core_md[out_idx], md[out_local])
-
-        history.append({
-            "loop": int(loop),
-            "n_current": int(n_cur),
-            "n_components": int(n_components),
-            "score_dim_used": int(dim),
-            "n_outliers_found": int(out_idx.size),
-            "removed_fraction": float(out_idx.size / n_cur) if n_cur else 0.0,
-            "cov_mode": params["cov_mode"],
-            "fdr_q": float(params["fdr_q"]),
-            "p_cut": float(p_cut) if np.isfinite(p_cut) else np.nan,
-            "max_remove_frac": float(params["max_remove_frac"]),
-        })
-
-        if out_idx.size == 0:
-            break
-        keep_mask[out_idx] = False
-
-    core_mask = core_rank > 0
-    return {
-        "core_mask": core_mask,
-        "core_rank": core_rank,
-        "core_pvalue": core_pvalue,
-        "core_md": core_md,
-        "core_indices": np.where(core_mask)[0].astype(int),
-        "params": params,
-        "history": history,
-    }
-
-def _budgeted_fdr_selection(
-    score: np.ndarray,
-    core: dict,
-    remove_percent: float,
-) -> tuple[np.ndarray, str, int]:
-    score = np.asarray(score, dtype=float)
-    n = score.size
-    n_remove = int(np.clip(round(n * float(remove_percent) / 100.0), 0, n))
-    out_mask = np.zeros(n, dtype=bool)
-    if n_remove == 0:
-        return out_mask, "manual_budget_empty", 0
-
-    core_idx = np.asarray(core["core_indices"], dtype=int)
-    if core_idx.size >= n_remove:
-        order = np.lexsort((-score[core_idx], core["core_pvalue"][core_idx]))
-        out_mask[core_idx[order[:n_remove]]] = True
-        return out_mask, "manual_budget_capped_fdr_core", int(core_idx.size)
-
-    out_mask[core_idx] = True
-    remaining = np.where(~out_mask)[0]
-    needed = n_remove - core_idx.size
-    if needed > 0 and remaining.size:
-        order = np.argsort(score[remaining])
-        out_mask[remaining[order[-needed:]]] = True
-    return out_mask, "manual_budget_fdr_core_plus_aero_fill", int(core_idx.size)
-
-def _select_from_rank(rank: np.ndarray, n_remove: int) -> np.ndarray:
-    rank = np.asarray(rank, dtype=float)
-    out_mask = np.zeros(rank.size, dtype=bool)
-    n_remove = int(np.clip(n_remove, 0, rank.size))
-    if n_remove:
-        order = np.argsort(rank)
-        out_mask[order[-n_remove:]] = True
-    return out_mask
-
-def _blocks_signature(blocks, wn, random_state: int):
-    parts = [int(random_state)]
-    if wn is not None:
-        w = np.asarray(wn, dtype=float).ravel()
-        parts.extend([w.size, round(float(np.nanmean(w)), 6), round(float(np.nanstd(w)), 6)])
-    for block in blocks:
-        x = np.asarray(block, dtype=float)
-        parts.extend([
-            x.shape,
-            round(float(np.nanmean(x)), 8),
-            round(float(np.nanstd(x)), 8),
-            round(float(np.nanmin(x)), 8),
-            round(float(np.nanmax(x)), 8),
-        ])
-    return tuple(parts)
-
-def _ipmd_fdr_trajectory_for_blocks(blocks, wn=None, random_state: int = 0):
-    key = _blocks_signature(blocks, wn, random_state)
-    cached = _AERO_BLOCK_TRAJECTORY_CACHE.get(key)
-    if cached is not None:
-        return cached
-
-    try:
-        try:
-            from a_iPMD import detect_outliers_pca_md_auto_4
-        except ModuleNotFoundError:
-            from Outlier_methods.a_iPMD import detect_outliers_pca_md_auto_4
-    except Exception:
-        return None
-
-    sensitivities = np.linspace(0.01, 0.8, 30)
-    total_n = int(sum(np.asarray(block).shape[1] for block in blocks))
-    records = []
-    first_seen = np.full(total_n, np.inf, dtype=float)
-
-    for sens in sensitivities:
-        global_mask = np.zeros(total_n, dtype=bool)
-        start = 0
-        for block in blocks:
-            n = np.asarray(block).shape[1]
-            try:
-                out_idx, out_mask, keep_mask, info = detect_outliers_pca_md_auto_4(
-                    block,
-                    wn=wn,
-                    sensitivity=float(sens),
-                    random_state=int(random_state),
-                    verbose=False,
-                    log_diagnostics=False,
-                )
-                out_idx = np.asarray(out_idx, dtype=int).ravel()
-                out_idx = out_idx[(out_idx >= 0) & (out_idx < n)]
-                global_mask[start + out_idx] = True
-            except Exception:
-                pass
-            start += n
-        first_seen[global_mask & ~np.isfinite(first_seen)] = float(sens)
-        records.append({
-            "sensitivity": float(sens),
-            "mask": global_mask,
-            "n_remove": int(global_mask.sum()),
-            "removed_percent": float(global_mask.mean() * 100.0),
-        })
-
-    trajectory_rank = np.zeros(total_n, dtype=float)
-    seen = np.isfinite(first_seen)
-    if np.any(seen):
-        trajectory_rank[seen] = 1.0 - _normalise01(first_seen[seen])
-
+def residuals(query, reference, x):
+    m = np.median(reference, axis=0)
+    r = query - m
+    h = float(np.max(np.abs(m)))
+    if h <= 0 or not np.isfinite(h):
+        raise ValueError("Undefined reference peak scale")
+    _, d = channel_stats(reference, True)
+    s = 1.4826 * d
+    a = np.abs(r)
+    dx = float(np.median(np.diff(x)))
     out = {
-        "records": records,
-        "trajectory_rank": trajectory_rank,
-        "first_seen_sensitivity": first_seen,
+        "residual_relative_rms": rms(r) / h,
+        "residual_relative_l2": np.linalg.norm(r, axis=1) / max(np.linalg.norm(m), EPS),
+        "residual_peak_absolute": a.max(1) / h,
+        "residual_peak_positive": np.maximum(r.max(1), 0) / h,
+        "residual_peak_negative": np.maximum(-r.min(1), 0) / h,
+        "residual_p95_absolute": np.quantile(a, 0.95, axis=1) / h,
+        "residual_extent_3mad": np.mean(a > 3 * s, axis=1),
+        "residual_excess_rms": rms(np.maximum(a - 3 * s, 0)) / h,
+        "residual_peak_wavenumber": x[np.argmax(a, axis=1)],
     }
-    _AERO_BLOCK_TRAJECTORY_CACHE[key] = out
+    for width in (5, 30, 60):
+        e = np.sqrt(
+            np.maximum(
+                uniform_filter1d(r * r, max(1, round(width / dx)), axis=1, mode="nearest"), 0
+            )
+        )
+        out[f"residual_scan_{width}"] = e.max(1) / h
+    return pd.DataFrame(out)
+
+
+def scan(a, width, dx):
+    return np.sqrt(
+        np.maximum(
+            uniform_filter1d(a * a, max(1, round(width / dx)), axis=1, mode="nearest"), 0
+        )
+    ).max(axis=1)
+
+
+def eigvals(Y):
+    Z = Y - Y.mean(0)
+    G = Z @ Z.T if len(Z) <= Z.shape[1] else Z.T @ Z
+    return np.maximum(np.linalg.eigvalsh(G)[::-1], 0) / (len(Y) - 1)
+
+
+def fit_pca(reference, seed):
+    eigenvalues = eigvals(reference)[: min(len(reference) - 1, reference.shape[1])]
+    if not len(eigenvalues) or not np.isfinite(eigenvalues).all() or eigenvalues[0] <= 0:
+        raise ValueError("No finite variance in the reference spectra.")
+    tolerance = eigenvalues[0] * np.finfo(float).eps * max(reference.shape)
+    cap = min(len(reference) - 2, reference.shape[1], int(np.sum(eigenvalues > tolerance)))
+    if cap < 1:
+        raise ValueError("The reference spectra do not support a principal component.")
+    rng = np.random.default_rng(seed)
+    null = []
+    for _ in range(PERMUTATIONS):
+        indices = np.argsort(rng.random(reference.shape), axis=0)
+        shuffled = np.take_along_axis(reference, indices, axis=0)
+        null.append(eigvals(shuffled)[: len(eigenvalues)])
+    threshold = np.quantile(null, 0.95, axis=0)
+    stops = np.flatnonzero(eigenvalues <= threshold)
+    proposed = int(stops[0]) if len(stops) else len(eigenvalues)
+    count = min(max(proposed, 1), cap)
+    model = PCA(n_components=count, svd_solver="full").fit(reference)
+    details = dict(
+        selected=count,
+        proposed=proposed,
+        rank_cap=cap,
+        eigenvalues=eigenvalues,
+        parallel95=threshold,
+        variance_fraction=float(eigenvalues[:count].sum() / eigenvalues.sum()),
+    )
+    return model, details
+
+
+def mahalanobis(model, reference, query):
+    scores = model.transform(reference)
+    projected = model.transform(query)
+    centre = scores.mean(0)
+    covariance = LedoitWolf().fit(scores)
+    values, rotation = np.linalg.eigh(covariance.covariance_)
+    if np.any(values <= 0):
+        raise ValueError("The score covariance has a nonpositive eigenvalue.")
+    contributions = ((projected - centre) @ rotation) ** 2 / values
+    details = dict(
+        query_scores=projected,
+        reference_score_mean=centre,
+        covariance_eigenvalues=values,
+        rotation=rotation,
+        contributions=contributions,
+        loadings=model.components_,
+        effective_loadings=rotation.T @ model.components_,
+        pca_mean=model.mean_,
+        shrinkage=np.array(covariance.shrinkage_),
+    )
+    return contributions.sum(1), details
+
+
+def spectral_descriptors(query, reference, x, seed, fold):
+    dx = float(np.median(np.diff(x)))
+    median, scale = channel_stats(reference, True)
+    z = (query - median) / (1.4826 * scale)
+    out = {f"reference_scan_{w}": scan(z, w, dx) for w in (5, 30, 60)}
+    out["functional_shape"] = z.std(axis=1)
+
+    transformed = snv(reference)
+    centre, spread = channel_stats(transformed)
+    train = (transformed - centre) / spread
+    test = (snv(query) - centre) / spread
+    model, reconstruction = fit_pca(train, seed + fold)
+    train_error = train - model.inverse_transform(model.transform(train))
+    test_error = test - model.inverse_transform(model.transform(test))
+    error_z = standardise(train_error, test_error, True)
+    for width in (10, 60):
+        out[f"reconstruction_scan_{width}"] = scan(error_z, width, dx)
+
+    def scales(residual):
+        fine, medium, broad = [
+            gaussian_filter1d(residual, max(0.5, width / dx), axis=1) for width in (3, 15, 60)
+        ]
+        return residual - fine, medium - broad, broad
+
+    for name, observed, expected in zip(
+        ("high", "low", "broad"), scales(query - median), scales(reference - median)
+    ):
+        profile = standardise(expected, observed, True)
+        if name == "broad":
+            out["scale_broad_rms"] = rms(profile)
+        else:
+            out[f"scale_{name}_max"] = np.abs(profile).max(axis=1)
+
+    amplitudes = residuals(query, reference, x)
+    model, distance = fit_pca(reference, seed + 1000 + fold)
+    out["MD_raw_LW"], diagnostics = mahalanobis(model, reference, query)
+    return pd.concat([pd.DataFrame(out), amplitudes], axis=1), dict(
+        F2=reconstruction, F6=distance, MD=diagnostics
+    )
+
+
+def calibration(v, core):
+    v = np.asarray(v, float)
+    ids = np.flatnonzero(core & np.isfinite(v))
+
+    def stats(z):
+        if len(z) < MIN_CAL:
+            return np.nan, np.nan
+        med = float(np.median(z))
+        scale = float(1.4826 * np.median(abs(z - med)))
+        tol = np.finfo(float).eps * max(1.0, float(np.max(abs(z)))) * 16
+        if scale <= tol:
+            scale = float((np.quantile(z, 0.9) - med) / 1.2815515655)
+        return med, scale if np.isfinite(scale) and scale > tol else np.nan
+
+    m, d = stats(v[ids])
+    out = (v - m) / d
+    for i in ids:
+        m, d = stats(v[ids[ids != i]])
+        out[i] = (v[i] - m) / d
     return out
 
-def aero_anomaly_scores(
-    spectra,
-    wn=None,
-    random_state: int = 0,
-    n_bootstrap: int = 80,
-    return_details: bool = True,
-):
 
-    spectra_mxn = _ensure_mxn(spectra, wn=wn)
-    raw = spectra_mxn.T
-    robust_shape = _robust_snv_rows(raw)
-    d1 = np.diff(robust_shape, axis=1)
-    d2 = np.diff(robust_shape, n=2, axis=1)
-
-    qc_components = _spectral_qc_components(raw, robust_shape)
-    components = {
-        "shape_no_pc1": _pca_md_score(robust_shape, n_components=10, exclude_pc1=True, random_state=random_state),
-        "shape_with_pc1": _pca_md_score(robust_shape, n_components=10, exclude_pc1=False, random_state=random_state),
-        "standardized_shape": _pca_md_score(raw, n_components=10, exclude_pc1=True, robust_feature_scale=True, random_state=random_state),
-        "first_derivative": _pca_md_score(d1, n_components=8, exclude_pc1=False, random_state=random_state),
-        "second_derivative": _pca_md_score(d2, n_components=6, exclude_pc1=False, random_state=random_state),
-        "reconstruction_error": _pca_reconstruction_score(robust_shape, n_components=14, random_state=random_state),
-        "spectral_qc": _spectral_qc_score(qc_components),
-    }
-    ranks = {name: _percentile_rank(values) for name, values in components.items()}
-    weights = _adaptive_weights(ranks)
-    adaptive_severity = sum(weights[name] * ranks[name] for name in weights)
-
-    # Preserve the iPMD-like behaviour as the ranking backbone. The auxiliary
-    # AERO views still contribute, but they no longer dilute the early PCA-MD
-    # tail that is often most relevant for downstream calibration.
-    ipmd_backbone = np.maximum(ranks["shape_no_pc1"], ranks["standardized_shape"])
-    shape_context = 0.72 * ipmd_backbone + 0.28 * ranks["shape_with_pc1"]
-    severity = (
-        0.56 * _normalise01(adaptive_severity)
-        + 0.34 * _normalise01(shape_context)
-        + 0.10 * ipmd_backbone
-    )
-    stability = _bootstrap_stability(ranks, weights, n_bootstrap, random_state=random_state)
-    score = (
-        0.76 * _normalise01(severity)
-        + 0.08 * stability
-        + 0.16 * ipmd_backbone
-    )
-    fdr_core = _aero_iterative_fdr_core(
-        spectra_mxn,
-        score,
-        sensitivity=0.64,
-        random_state=random_state,
-    )
-    recommendation = _score_tail_recommendation(score, stability=stability)
-
-    if not return_details:
-        return score
-
-    reason_scores = {
-        "shape_outlier": np.maximum(ranks["shape_no_pc1"], ranks["standardized_shape"]),
-        "intensity_outlier": ranks["shape_with_pc1"],
-        "derivative_outlier": np.maximum(ranks["first_derivative"], ranks["second_derivative"]),
-        "reconstruction_outlier": ranks["reconstruction_error"],
-        "spectral_qc_outlier": ranks["spectral_qc"],
-        **{f"qc_{name}": _percentile_rank(value) for name, value in qc_components.items()},
-    }
-    return score, {
-        "components": components,
-        "component_ranks": ranks,
-        "component_weights": weights,
-        "adaptive_severity_score": adaptive_severity,
-        "ipmd_backbone_score": ipmd_backbone,
-        "shape_context_score": shape_context,
-        "severity_score": severity,
-        "stability_score": stability,
-        "fdr_core": fdr_core,
-        "recommendation": recommendation,
-        "reason_scores": reason_scores,
-        "qc_components": qc_components,
-    }
-
-
-def recommend_aero_removal(spectra, wn=None, random_state: int = 0, n_bootstrap: int = 80) -> dict:
-    score, details = aero_anomaly_scores(
-        spectra, wn=wn, random_state=random_state, n_bootstrap=n_bootstrap, return_details=True
-    )
-    out = dict(details["recommendation"])
-    out["score"] = score
-    return out
-
-def AERO_blocks(
-    blocks,
-    wn=None,
-    remove_percent: float | None = None,
-    random_state: int = 0,
-    n_bootstrap: int = 80,
-    return_details: bool = True,
-):
-    block_arrays = [_ensure_mxn(block, wn=wn) for block in blocks]
-    block_details = []
-    total_n = int(sum(block.shape[1] for block in block_arrays))
-    if total_n == 0:
-        raise ValueError("AERO_blocks received no spectra")
-
-    scores = []
-    core_ranks = []
-    aero_ranks = []
-    for block in block_arrays:
-        score, details = aero_anomaly_scores(
-            block,
-            wn=wn,
-            random_state=random_state,
-            n_bootstrap=n_bootstrap,
-            return_details=True,
+def score_reference(X, x, core, fold, pool, seed=SEED):
+    if core.sum() < MIN_CAL + 1:
+        raise ValueError(
+            "Too few reference spectra for calibration. Use a larger, more homogeneous batch."
         )
-        core = details["fdr_core"]
-        core_rank = np.asarray(core["core_rank"], dtype=float)
-        fdr_strength = _normalise01(-np.log10(np.maximum(core["core_pvalue"], 1e-300)))
-        aero_rank = _percentile_rank(score)
-        block_rank = 0.62 * core_rank + 0.24 * fdr_strength + 0.14 * aero_rank
-        scores.append(score)
-        core_ranks.append(core_rank)
-        aero_ranks.append(block_rank)
-        block_details.append(details)
-
-    global_score = np.concatenate(scores)
-    if remove_percent is None:
-        recs = [d["recommendation"]["recommended_percent"] for d in block_details]
-        remove_percent = float(np.nanmedian(recs))
-        selection_mode = "auto_blocks_fdr_budget"
-    else:
-        selection_mode = "manual_blocks_fdr_budget"
-
-    n_remove = int(np.clip(round(total_n * float(remove_percent) / 100.0), 0, total_n))
-    aero_global_rank = _percentile_rank(global_score)
-    trajectory = _ipmd_fdr_trajectory_for_blocks(block_arrays, wn=wn, random_state=random_state)
-    trajectory_record = None
-    if trajectory is not None and trajectory["records"]:
-        trajectory_record = min(
-            trajectory["records"],
-            key=lambda rec: (abs(rec["n_remove"] - n_remove), abs(rec["removed_percent"] - float(remove_percent))),
-        )
-        # The FDR trajectory is the removal backbone; AERO evidence only refines
-        # ordering at the requested budget.
-        global_rank = (
-            100.0 * trajectory_record["mask"].astype(float)
-            + 10.0 * trajectory["trajectory_rank"]
-            + 0.25 * aero_global_rank
-        )
-        selection_mode += "_ipmd_trajectory_ranked"
-    else:
-        global_rank = np.concatenate(aero_ranks)
-
-    global_mask = _select_from_rank(global_rank, n_remove)
-
-    out_indices = []
-    out_masks = []
-    keep_masks = []
-    start = 0
-    for block in block_arrays:
-        n = block.shape[1]
-        mask = global_mask[start:start + n]
-        out_masks.append(mask.copy())
-        keep_masks.append(~mask)
-        out_indices.append(np.where(mask)[0].astype(int))
-        start += n
-
-    info = {
-        "N_total": total_n,
-        "N_outliers": int(global_mask.sum()),
-        "N_kept": int(total_n - global_mask.sum()),
-        "selection_mode": selection_mode,
-        "remove_percent": float(remove_percent),
-        "score": global_score,
-        "block_details": block_details,
-        "trajectory_record": trajectory_record,
-        "params": {
-            "method": "AERO_blocks_iterative_robust_fdr_budget",
-            "remove_percent": float(remove_percent),
-            "random_state": int(random_state),
-            "n_bootstrap": int(n_bootstrap),
-        },
-    }
-    if return_details:
-        info["global_rank"] = global_rank
-        info["global_mask"] = global_mask
-    return out_indices, out_masks, keep_masks, info
-
-def AERO(
-    spectra,
-    wn=None,
-    remove_percent: float | None = None,
-    random_state: int = 0,
-    n_bootstrap: int = 80,
-    return_details: bool = True,
-):
-    spectra_mxn = _ensure_mxn(spectra, wn=wn)
-    score, details = aero_anomaly_scores(
-        spectra_mxn, random_state=random_state, n_bootstrap=n_bootstrap, return_details=True
+    raw = pd.DataFrame(
+        index=np.arange(len(X)), columns=list(dict.fromkeys(SCORE_COLS + RESIDUAL)), dtype=float
     )
-    requested_remove_percent = remove_percent
-    if remove_percent is None:
-        selection_mode = "auto"
-        remove_percent = details["recommendation"]["recommended_percent"]
-    else:
-        selection_mode = "manual"
+    diagnostics = []
+    for f in range(N_FOLDS):
+        q = np.flatnonzero(fold == f)
+        ids = pool[core[pool] & (fold[pool] != f)]
+        if len(ids) < MIN_FIT:
+            raise ValueError(
+                f"fold {f}: only {len(ids)} reference spectra available, at least {MIN_FIT} required."
+            )
+        if not len(q):
+            continue
+        z, details = spectral_descriptors(X[q], X[ids], x, seed, f)
+        raw.loc[q, z.columns] = z.to_numpy()
+        diagnostics.append(dict(fold=f, query_indices=q, reference_indices=ids, **details))
+    std = pd.DataFrame({d: calibration(raw[d], core) for d in SCORE_COLS})
+    family = pd.DataFrame(
+        {f: std[cols].clip(lower=0).max(axis=1, skipna=False) for f, cols in FAMILIES.items()}
+    )
+    score = family[list(FAMILIES)].mean(axis=1, skipna=False)
+    return dict(
+        core=core,
+        fold=fold,
+        raw=raw,
+        std=std,
+        family=family,
+        score=score,
+        pca_diagnostics=diagnostics,
+    )
 
-    n = score.size
-    if requested_remove_percent is None:
-        out_mask, selection_mode, core_available = _budgeted_fdr_selection(
-            score,
-            details["fdr_core"],
-            details["recommendation"]["recommended_percent"],
+
+def assess(X, x, seed):
+    X = np.asarray(X, float)
+    x = np.asarray(x, float)
+    if (
+        X.ndim != 2
+        or x.shape != (X.shape[1],)
+        or not np.isfinite(X).all()
+        or not np.isfinite(x).all()
+        or np.any(np.diff(x) <= 0)
+    ):
+        raise ValueError("Use finite spectra and a strictly monotonic Raman shift axis.")
+    if np.any(np.linalg.norm(X, axis=1) <= 0):
+        raise ValueError("The batch contains a spectrum with zero norm.")
+    ix, k = reference_indices(X)
+    core = np.isin(np.arange(len(X)), ix)
+    rng = np.random.default_rng(seed)
+    fold = np.full(len(X), -1, int)
+    for ids in (ix, np.flatnonzero(~core)):
+        for f, part in enumerate(np.array_split(rng.permutation(ids), N_FOLDS)):
+            fold[part] = f
+    fit = score_reference(X, x, core, fold, ix, seed)
+    fit["k"] = k
+    fit["pool"] = ix
+    fit["grid_rel_deviation"] = float(
+        np.max(abs(np.diff(x) - np.median(np.diff(x)))) / np.median(np.diff(x))
+    )
+    if fit["grid_rel_deviation"] > 0.02:
+        warnings.warn(
+            "Uneven Raman shift spacing. Window widths use the median spacing.", stacklevel=2
         )
-        selection_mode = "auto_" + selection_mode
-    else:
-        out_mask, selection_mode, core_available = _budgeted_fdr_selection(
-            score,
-            details["fdr_core"],
-            float(remove_percent),
+    return fit
+
+
+def rank_order(v):
+    v = np.asarray(v, float)
+    if not np.isfinite(v).all():
+        raise ValueError(
+            "Some descriptors have insufficient reference variation to rank this batch."
         )
+    return np.lexsort((np.arange(len(v)), -v))
 
-    n_remove = int(out_mask.sum())
-    threshold = float(np.min(score[out_mask])) if n_remove else np.inf
 
-    out_idx = np.where(out_mask)[0].astype(int)
-    keep_mask = ~out_mask
-    info = {
-        "N_total": int(n),
-        "N_outliers": int(out_mask.sum()),
-        "N_kept": int(keep_mask.sum()),
-        "selection_mode": selection_mode,
-        "requested_remove_percent": None if requested_remove_percent is None else float(requested_remove_percent),
-        "remove_percent": float(remove_percent),
-        "recommended_percent": float(details["recommendation"]["recommended_percent"]),
-        "recommended_range": tuple(float(x) for x in details["recommendation"]["recommended_range"]),
-        "core_percent": float(details["recommendation"]["core_percent"]),
-        "broad_tail_percent": float(details["recommendation"]["broad_tail_percent"]),
-        "score_threshold": threshold,
-        "score": score,
-        "fdr_core_available": int(core_available),
-        "params": {
-            "method": "AERO_iterative_robust_fdr_budget",
-            "selection_mode": selection_mode,
-            "requested_remove_percent": None if requested_remove_percent is None else float(requested_remove_percent),
-            "remove_percent": float(remove_percent),
-            "fdr_core_sensitivity": 0.64,
-            "random_state": int(random_state),
-            "n_bootstrap": int(n_bootstrap),
-        },
-    }
-    if return_details:
-        info.update(details)
-    return out_idx, out_mask, keep_mask, info
+def manual_mask(v, percentage):
+    if not np.isfinite(percentage) or not 0 <= percentage <= 100:
+        raise ValueError("percentage must be 0 to 100")
+    order = rank_order(v)
+    mask = np.zeros(len(v), bool)
+    mask[order[: int(round(len(v) * percentage / 100))]] = True
+    return mask
+
+
+def automatic_selection(score):
+    v = np.asarray(score, float)
+    order = rank_order(v)
+    med = float(np.median(v))
+    mad = float(1.4826 * np.median(abs(v - med)))
+    threshold = med + 3 * mad
+    info = dict(method=AUTO_METHOD, threshold=threshold, median=med, scaled_mad=mad)
+    if mad <= np.finfo(float).eps * max(1.0, np.max(abs(v))) * 16:
+        if np.ptp(v) <= 1e-12:
+            return np.zeros(len(v), bool), dict(info, status="no_evidence_constant")
+        return None, dict(info, status="abstain_zero_MAD")
+    k = int(np.sum(v > threshold))
+    mask = v > v[order[k]] if 0 < k < len(v) else np.full(len(v), k == len(v), bool)
+    return mask, dict(info, status="ok" if mask.any() else "no_evidence")
+
+
+def detect(spectra, wavenumbers, *, seed=SEED, normalise=False):
+    X = np.asarray(spectra, float)
+    x = np.asarray(wavenumbers, float)
+    if X.ndim != 2 or x.ndim != 1 or X.shape[1] != len(x) or len(x) < 2:
+        raise ValueError("Expected N x P spectra and a matching P-channel Raman axis")
+    if np.all(np.diff(x) < 0):
+        x = x[::-1].copy()
+        X = X[:, ::-1].copy()
+    if normalise:
+        raise ValueError("Use l2(spectra) before calling detect if normalisation is required.")
+    with threadpool_limits(limits=1):
+        fit = assess(X, x, seed)
+    score = fit["score"].to_numpy()
+    order = rank_order(score)
+    rank = np.empty(len(X), int)
+    rank[order] = np.arange(1, len(X) + 1)
+    mask, info = automatic_selection(score)
+    info.update(provisional=True, validated_for_A2=False)
+    return dict(
+        spectra=X,
+        wavenumbers=x,
+        score=score,
+        rank=rank,
+        order=order,
+        H1=fit["core"],
+        fold=fit["fold"],
+        family=fit["family"],
+        descriptors=fit["raw"],
+        standardised_descriptors=fit["std"],
+        auto_mask=mask,
+        auto_status=info["status"],
+        auto_info=info,
+        recommended_percent=None if mask is None else 100 * float(mask.mean()),
+        grid_rel_deviation=fit["grid_rel_deviation"],
+        seed=seed,
+        version=VERSION,
+        normalisation="none",
+        pca_diagnostics=fit["pca_diagnostics"],
+    )
+
+
+def AERO(spectra, wn, remove_percent=None, *, seed=SEED, normalise=False):
+
+    X = np.asarray(spectra, float)
+    x = np.asarray(wn, float)
+    if X.ndim == 2 and x.ndim == 1 and X.shape[1] != len(x) and X.shape[0] == len(x):
+        X = X.T
+    info = detect(X, x, seed=seed, normalise=normalise)
+    mask = (
+        info["auto_mask"]
+        if remove_percent is None
+        else manual_mask(info["score"], remove_percent)
+    )
+    info["selection_mode"] = "automatic" if remove_percent is None else "manual"
+    info["N_total"] = len(X)
+    info["N_outliers"] = None if mask is None else int(mask.sum())
+    info["N_kept"] = None if mask is None else int((~mask).sum())
+    if mask is None:
+        return None, None, None, info
+    return np.flatnonzero(mask), mask, ~mask, info
+
+
+def read_batch(path, *, header=False, rows=False):
+    if path.suffix.lower() == ".npz":
+        if header or rows:
+            raise ValueError("--header and --rows apply only to text files.")
+        with np.load(path, allow_pickle=False) as data:
+            if not {"x", "spectra"}.issubset(data.files):
+                raise ValueError("An NPZ file needs the arrays 'x' and 'spectra'.")
+            return data["spectra"], data["x"], None
+
+    if rows and header:
+        raise ValueError("For --rows, put the numeric Raman shifts in the first row.")
+    sep = "," if path.suffix.lower() == ".csv" else r"\s+"
+    frame = pd.read_csv(path, sep=sep, header=0 if header else None, engine="python")
+    matrix = frame.to_numpy(dtype=float)
+    if rows:
+        matrix = matrix.T
+    if matrix.shape[1] < 2 or matrix.shape[0] < 2:
+        raise ValueError("Supply a Raman shift axis and a matrix of intensities.")
+    if matrix[0, 0] > matrix[-1, 0]:
+        matrix = matrix[::-1]
+    return matrix[:, 1:].T, matrix[:, 0], frame.columns[1:] if header else None
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Rank preprocessed Raman spectra from one batch."
+    )
+    parser.add_argument("input", type=Path, help="NPZ, CSV or whitespace-delimited data")
+    parser.add_argument("-o", "--output", type=Path, help="New CSV file for the ranking")
+    parser.add_argument(
+        "--header", action="store_true", help="Read spectrum names from the first line"
+    )
+    parser.add_argument(
+        "--rows",
+        action="store_true",
+        help="Read a numeric axis row followed by one row per spectrum",
+    )
+    parser.add_argument(
+        "--l2",
+        action="store_true",
+        help="Scale each spectrum to unit Euclidean norm before scoring",
+    )
+    parser.add_argument(
+        "--seed", type=int, default=SEED, help="Seed for folds and parallel analysis"
+    )
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--remove-percent",
+        type=float,
+        metavar="P",
+        help="Flag the first P percent of the ranking",
+    )
+    selection.add_argument(
+        "--auto",
+        action="store_true",
+        help="Flag scores above the median plus three scaled MADs",
+    )
+    args = parser.parse_args()
+    path = args.input.expanduser()
+    target = (
+        args.output.expanduser() if args.output else path.with_name(path.stem + "_ranks.csv")
+    )
+    if args.seed < 0:
+        parser.error("Use a nonnegative seed.")
+    if args.remove_percent is not None and not 0 <= args.remove_percent <= 100:
+        parser.error("The removal percentage must be between 0 and 100.")
+    if target.exists():
+        parser.error(f"{target} already exists. Choose a new output path.")
+    try:
+        spectra, x, names = read_batch(path, header=args.header, rows=args.rows)
+        result = detect(l2(spectra) if args.l2 else spectra, x, seed=args.seed)
+        output = result["family"].copy()
+        output.insert(0, "reference", result["H1"].astype(int))
+        output.insert(0, "score", result["score"])
+        output.insert(0, "rank", result["rank"])
+        if names is not None:
+            output.insert(0, "name", names)
+        output.insert(0, "index0", np.arange(len(output)))
+        mask = None
+        if args.remove_percent is not None:
+            mask = manual_mask(result["score"], args.remove_percent)
+        elif args.auto:
+            mask = result["auto_mask"]
+            if mask is None:
+                parser.error("The score MAD is zero. Omit --auto to export the ranking alone.")
+        if mask is not None:
+            output.insert(3, "remove", mask.astype(int))
+            print(f"Flagged {mask.sum()} of {len(mask)} spectra.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        output.to_csv(target, index=False, mode="x")
+        print(f"Saved {len(output)} ranks in input order to {target}")
+    except (OSError, ValueError, np.linalg.LinAlgError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()
